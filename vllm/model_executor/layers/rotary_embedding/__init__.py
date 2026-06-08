@@ -24,6 +24,7 @@ from .mrope_interleaved import MRotaryEmbeddingInterleaved
 from .ntk_scaling_rope import NTKScalingRotaryEmbedding
 from .phi3_long_rope_scaled_rope import Phi3LongRoPEScaledRotaryEmbedding
 from .telechat3_scaling_rope import TeleChat3RoPEScaledRotaryEmbedding
+from .drope import DroPERotaryEmbedding
 from .xdrope import XDRotaryEmbedding
 from .yarn_scaling_rope import YaRNScalingRotaryEmbedding
 
@@ -239,6 +240,23 @@ def get_rope(
             scaling_alpha,
             dtype,
             xdrope_section=rope_parameters["xdrope_section"],
+        )
+    elif scaling_type == "drope":
+        # DroPE: standard RoPE within the native context, identity (no rotation)
+        # beyond it. Build the cache at the extended length (native * factor) so it
+        # covers the full window; the identity rows live in the cache, forward is
+        # unchanged. For GDN/Mamba hybrids whose recurrent layers carry position.
+        original_max_position = rope_parameters["original_max_position_embeddings"]
+        scaling_factor = rope_parameters.get("factor", 1.0)
+        extended_max = int(original_max_position * scaling_factor)
+        rotary_emb = DroPERotaryEmbedding(
+            head_size,
+            rotary_dim,
+            extended_max,
+            base,
+            is_neox_style,
+            dtype,
+            original_max_position,
         )
     elif scaling_type == "yarn":
         scaling_factor = rope_parameters["factor"]
