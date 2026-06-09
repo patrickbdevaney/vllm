@@ -179,10 +179,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.use_aux_hidden_state_outputs = True
                 if self.use_pp:
                     raise ValueError("EAGLE3 with pipeline parallel is not supported.")
+        elif self.vllm_config.diffusion_config is not None:
+            self.num_speculative_steps = self.vllm_config.diffusion_config.num_speculative_tokens
+
+        self._num_bonus_tokens = 0 if self.vllm_config.diffusion_config is not None else 1
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
-        self.uniform_decode_query_len = 1 + self.num_speculative_steps
+        self.uniform_decode_query_len = self._num_bonus_tokens + self.num_speculative_steps
 
         # Pooling models.
         self.is_pooling_model = self.model_config.runner_type == "pooling"
@@ -217,7 +221,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 device=self.device,
                 req_states=self.req_states,
                 logprobs_mode=self.model_config.logprobs_mode,
-                num_speculative_tokens=self.num_speculative_steps + 1,
+                num_speculative_tokens=self.num_speculative_steps + self._num_bonus_tokens,
             )
             if self.speculative_config is not None:
                 self.rejection_sampler = RejectionSampler(
@@ -227,13 +231,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             self.prompt_logprobs_worker = PromptLogprobsWorker(self.max_num_reqs)
             self.structured_outputs_worker = StructuredOutputsWorker(
-                max_num_logits=self.max_num_reqs * (self.num_speculative_steps + 1),
+                max_num_logits=self.max_num_reqs * (self.num_speculative_steps + self._num_bonus_tokens),
                 vocab_size=self.vocab_size,
                 device=self.device,
             )
 
         # For CUDA graphs, and will init cudagraph_manager after init_attn_backend.
-        self.decode_query_len = self.num_speculative_steps + 1
+        self.decode_query_len = self.num_speculative_steps + self._num_bonus_tokens
         self.cudagraph_manager: ModelCudaGraphManager | None = None
         # LoRA-related workers.
         self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)
@@ -305,6 +309,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
+
+        # Allow ModelState to wrap or replace the sampler (e.g. diffusion)
+        if self.sampler is not None:
+            custom = self.model_state.custom_sampler(
+                self.sampler, self.vllm_config)
+            if custom is not None:
+                self.sampler, self.rejection_sampler = custom
+
         if self.is_pooling_model and self.is_last_pp_rank:
             self.pooling_runner = PoolingRunner(self.model)
         eplb_models_added |= self.eplb.maybe_register_model(
@@ -651,6 +663,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.prompt_logprobs_worker is not None:
             self.prompt_logprobs_worker.remove_request(req_id)
         self.lora_state.remove_request(req_id)
+        self.model_state.remove_request(req_id)
         return True
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -743,6 +756,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         num_draft_tokens_per_req = None
+        bonus = self._num_bonus_tokens
         if not draft_tokens:
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
@@ -762,15 +776,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 count=num_reqs,
             )
             total_num_draft_tokens = int(num_draft_tokens_per_req.sum())
-            total_num_logits = num_reqs + total_num_draft_tokens
+            total_num_logits = num_reqs * bonus + total_num_draft_tokens
 
-            num_logits = num_draft_tokens_per_req + 1
+            num_logits = num_draft_tokens_per_req + bonus
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
             cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
 
-            max_expand_len = self.num_speculative_steps + 1
+            max_expand_len = self.num_speculative_steps + bonus
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                 idx_mapping, total_num_logits, cu_num_logits, max_expand_len
             )
@@ -839,6 +853,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.draft_tokens,
             cu_num_logits,
             total_num_logits,
+            num_bonus_tokens=bonus,
         )
 
         # CPU upper bound on seq_lens; padded entries left at zero.
@@ -921,18 +936,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 grammar_output.grammar_bitmask,
             )
 
-        if input_batch.num_draft_tokens == 0:
-            # No draft tokens (common case).
+        if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)
         else:
-            # Rejection sampling for spec decoding.
-            assert self.rejection_sampler is not None
             assert self.speculator is not None
             sampler_output = self.rejection_sampler(
                 logits,
                 input_batch,
-                # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
             )
 
@@ -996,6 +1007,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        self.model_state.before_step(scheduler_output, dummy_run=dummy_run)
+
         if not dummy_run:
             # Update the request states.
             self.finish_requests(scheduler_output)
@@ -1084,6 +1097,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.attn_groups,
                 self.kv_cache_config,
             )
+
+            remapped = None
+            if isinstance(attn_metadata, dict):
+                remapped = attn_metadata.pop("remapped_slot_mappings", None)
+            if remapped is not None:
+                slot_mappings_by_layer = build_slot_mappings_by_layer(
+                    remapped, self.kv_cache_config
+                )
 
         inputs_embeds = None
         if self.supports_mm_inputs and self.is_first_pp_rank:
@@ -1307,6 +1328,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return async_output.get_output()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        custom = self.model_state.take_draft_token_ids()
+        if custom is not None:
+            for i, req_id in enumerate(custom.req_ids):
+                req_idx = self.req_states.req_id_to_index.get(req_id)
+                if req_idx is not None:
+                    tokens = custom.draft_token_ids[i]
+                    n = min(len(tokens), self.req_states.draft_tokens.shape[1])
+                    self.req_states.draft_tokens[req_idx, :n] = torch.tensor(
+                        tokens[:n],
+                        dtype=self.req_states.draft_tokens.dtype,
+                        device=self.req_states.draft_tokens.device,
+                    )
+            return custom
         return self.draft_tokens_handler.get_draft_tokens()
 
     @torch.inference_mode()

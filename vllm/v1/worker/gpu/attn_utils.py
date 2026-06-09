@@ -312,6 +312,8 @@ def build_attn_metadata(
     positions: torch.Tensor | None = None,
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     for_cudagraph_capture: bool = False,
+    causal: bool | torch.Tensor = True,
+    dllm_prefix_lengths: list[int] | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if dcp_local_seq_lens is not None:
@@ -341,9 +343,10 @@ def build_attn_metadata(
             max_query_len=max_query_len,
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
-            causal=True,
+            causal=causal,
             dcp_local_seq_lens=dcp_local_seq_lens,
             positions=positions,
+            dllm_prefix_lengths=dllm_prefix_lengths,
             **common_attn_metadata_extra_kwargs,
         )
 
